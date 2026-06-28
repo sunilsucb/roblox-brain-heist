@@ -1,0 +1,743 @@
+===== default.project.json =====
+{
+  "$schema": "https://rojo.space/schemas/project.json",
+  "name": "BrainHeist",
+  "tree": {
+    "$className": "DataModel",
+    "ReplicatedStorage": {
+      "Shared": {
+        "$path": "src/ReplicatedStorage/Shared"
+      }
+    },
+    "ServerScriptService": {
+      "$path": "src/ServerScriptService"
+    },
+    "StarterPlayer": {
+      "StarterPlayerScripts": {
+        "$path": "src/StarterPlayer/StarterPlayerScripts"
+      }
+    }
+  }
+}
+
+
+===== src/ReplicatedStorage/Shared/GameConfig.lua =====
+local GameConfig = {
+	StartingCash = 250,
+	IncomeTickSeconds = 2,
+	BaseLockSeconds = 60,
+	BaseLockCooldownSeconds = 120,
+	StealWalkSpeed = 12,
+	NormalWalkSpeed = 16,
+	MaxSlotsPerBase = 8,
+	ConveyorSpawnSeconds = 8,
+	StealDistance = 10,
+	DropOnHitDamageThreshold = 1,
+	RebirthCashCost = 5000,
+	RebirthMultiplierGain = 0.2,
+}
+
+return GameConfig
+
+
+===== src/ReplicatedStorage/Shared/BrainrotDefinitions.lua =====
+local BrainrotDefinitions = {
+	{
+		id = "toaster_goblin",
+		name = "Toaster Goblin",
+		rarity = "Common",
+		cost = 100,
+		incomePerTick = 8,
+		color = Color3.fromRGB(163, 162, 165),
+	},
+	{
+		id = "tax_frog",
+		name = "Tax Frog",
+		rarity = "Rare",
+		cost = 300,
+		incomePerTick = 24,
+		color = Color3.fromRGB(81, 181, 104),
+	},
+	{
+		id = "laser_uncle",
+		name = "Laser Uncle",
+		rarity = "Epic",
+		cost = 900,
+		incomePerTick = 80,
+		color = Color3.fromRGB(255, 115, 0),
+	},
+	{
+		id = "moonlawyer",
+		name = "Moon Lawyer",
+		rarity = "Legendary",
+		cost = 2400,
+		incomePerTick = 250,
+		color = Color3.fromRGB(153, 102, 255),
+	},
+}
+
+return BrainrotDefinitions
+
+
+===== src/ServerScriptService/GameBootstrap.server.lua =====
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local GameConfig = require(Shared:WaitForChild("GameConfig"))
+
+local GameState = require(script.Services:WaitForChild("GameState"))
+local BaseService = require(script.Services:WaitForChild("BaseService"))
+local ConveyorService = require(script.Services:WaitForChild("ConveyorService"))
+local EconomyService = require(script.Services:WaitForChild("EconomyService"))
+local StealService = require(script.Services:WaitForChild("StealService"))
+local UnitService = require(script.Services:WaitForChild("UnitService"))
+
+local function attachLeaderstats(player)
+	local leaderstats = Instance.new("Folder")
+	leaderstats.Name = "leaderstats"
+	leaderstats.Parent = player
+
+	local cash = Instance.new("IntValue")
+	cash.Name = "Cash"
+	cash.Parent = leaderstats
+
+	local rebirths = Instance.new("IntValue")
+	rebirths.Name = "Rebirths"
+	rebirths.Parent = leaderstats
+
+	task.spawn(function()
+		while player.Parent do
+			task.wait(0.5)
+			local profile = GameState.EnsurePlayerState(player)
+			cash.Value = profile.Cash
+			rebirths.Value = profile.Rebirths
+		end
+	end)
+end
+
+Players.PlayerAdded:Connect(function(player)
+	GameState.EnsurePlayerState(player)
+	attachLeaderstats(player)
+	StealService.BindCharacter(player)
+	task.wait(1)
+	BaseService.AssignBases()
+	UnitService.RefreshOwnerUnits(player)
+end)
+
+for _, player in Players:GetPlayers() do
+	attachLeaderstats(player)
+	StealService.BindCharacter(player)
+end
+
+BaseService.AssignBases()
+EconomyService.StartPassiveIncomeLoop()
+ConveyorService.Start()
+
+local rebirthPad = workspace:FindFirstChild("RebirthPad")
+if rebirthPad then
+	rebirthPad.Touched:Connect(function(hit)
+		local character = hit.Parent
+		local player = character and Players:GetPlayerFromCharacter(character)
+		if not player then
+			return
+		end
+
+		local profile = GameState.EnsurePlayerState(player)
+		if profile.Cash < GameConfig.RebirthCashCost then
+			return
+		end
+
+		profile.Cash = 0
+		profile.Units = {}
+		profile.Rebirths += 1
+		profile.Multiplier += GameConfig.RebirthMultiplierGain
+		UnitService.RefreshOwnerUnits(player)
+	end)
+end
+
+
+===== src/ServerScriptService/Services/GameState.lua =====
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local GameConfig = require(Shared:WaitForChild("GameConfig"))
+
+local GameState = {
+	Players = {},
+	Bases = {},
+	Carry = {},
+}
+
+local function ensurePlayerState(player)
+	if not GameState.Players[player] then
+		GameState.Players[player] = {
+			Cash = GameConfig.StartingCash,
+			Rebirths = 0,
+			Multiplier = 1,
+			Units = {},
+		}
+	end
+
+	return GameState.Players[player]
+end
+
+local function cleanupPlayerState(player)
+	GameState.Players[player] = nil
+	GameState.Carry[player] = nil
+	GameState.Bases[player] = nil
+end
+
+Players.PlayerAdded:Connect(ensurePlayerState)
+Players.PlayerRemoving:Connect(cleanupPlayerState)
+
+for _, player in Players:GetPlayers() do
+	ensurePlayerState(player)
+end
+
+return {
+	EnsurePlayerState = ensurePlayerState,
+	CleanupPlayerState = cleanupPlayerState,
+	Data = GameState,
+}
+
+
+===== src/ServerScriptService/Services/BaseService.lua =====
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+
+local GameState = require(script.Parent:WaitForChild("GameState"))
+local State = GameState.Data
+
+local BaseService = {}
+
+local function findBaseFolder()
+	local folder = Workspace:FindFirstChild("Bases")
+	if folder then
+		return folder
+	end
+
+	folder = Instance.new("Folder")
+	folder.Name = "Bases"
+	folder.Parent = Workspace
+	return folder
+end
+
+function BaseService.AssignBases()
+	local basesFolder = findBaseFolder()
+	local baseSpawns = basesFolder:GetChildren()
+
+	table.sort(baseSpawns, function(a, b)
+		return a.Name < b.Name
+	end)
+
+	for index, player in ipairs(Players:GetPlayers()) do
+		local spawnPart = baseSpawns[index]
+		if spawnPart then
+			State.Bases[player] = {
+				Part = spawnPart,
+				LockedUntil = 0,
+				LockCooldownUntil = 0,
+			}
+			player.RespawnLocation = spawnPart
+		end
+	end
+end
+
+function BaseService.IsLocked(owner)
+	local base = State.Bases[owner]
+	if not base then
+		return false
+	end
+
+	return time() < base.LockedUntil
+end
+
+function BaseService.TryLock(owner, duration, cooldown)
+	local base = State.Bases[owner]
+	if not base then
+		return false, "No base"
+	end
+
+	if time() < base.LockCooldownUntil then
+		return false, "Cooldown active"
+	end
+
+	base.LockedUntil = time() + duration
+	base.LockCooldownUntil = time() + cooldown
+	return true
+end
+
+return BaseService
+
+
+===== src/ServerScriptService/Services/EconomyService.lua =====
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local GameConfig = require(Shared:WaitForChild("GameConfig"))
+
+local GameState = require(script.Parent:WaitForChild("GameState"))
+local State = GameState.Data
+
+local EconomyService = {}
+
+function EconomyService.AddCash(player, amount)
+	local profile = GameState.EnsurePlayerState(player)
+	profile.Cash += amount
+	return profile.Cash
+end
+
+function EconomyService.TrySpend(player, amount)
+	local profile = GameState.EnsurePlayerState(player)
+	if profile.Cash < amount then
+		return false
+	end
+
+	profile.Cash -= amount
+	return true
+end
+
+function EconomyService.AddUnit(owner, unitData)
+	local profile = GameState.EnsurePlayerState(owner)
+	table.insert(profile.Units, unitData)
+end
+
+function EconomyService.RemoveUnit(owner, unitId)
+	local profile = GameState.EnsurePlayerState(owner)
+	for index, unit in ipairs(profile.Units) do
+		if unit.instanceId == unitId then
+			table.remove(profile.Units, index)
+			return unit
+		end
+	end
+
+	return nil
+end
+
+function EconomyService.StartPassiveIncomeLoop()
+	task.spawn(function()
+		while true do
+			task.wait(GameConfig.IncomeTickSeconds)
+			for player, profile in pairs(State.Players) do
+				local tickIncome = 0
+				for _, unit in ipairs(profile.Units) do
+					tickIncome += unit.incomePerTick
+				end
+				profile.Cash += math.floor(tickIncome * profile.Multiplier)
+			end
+		end
+	end)
+end
+
+return EconomyService
+
+
+===== src/ServerScriptService/Services/ConveyorService.lua =====
+local HttpService = game:GetService("HttpService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local GameConfig = require(Shared:WaitForChild("GameConfig"))
+local Definitions = require(Shared:WaitForChild("BrainrotDefinitions"))
+local EconomyService = require(script.Parent:WaitForChild("EconomyService"))
+local UnitService = require(script.Parent:WaitForChild("UnitService"))
+
+local ConveyorService = {}
+
+local function getConveyorFolder()
+	local folder = Workspace:FindFirstChild("ConveyorUnits")
+	if folder then
+		return folder
+	end
+
+	folder = Instance.new("Folder")
+	folder.Name = "ConveyorUnits"
+	folder.Parent = Workspace
+	return folder
+end
+
+local function spawnDisplayUnit(definition)
+	local model = Instance.new("Part")
+	model.Name = definition.name
+	model.Size = Vector3.new(3, 3, 3)
+	model.Shape = Enum.PartType.Ball
+	model.Color = definition.color
+	model.TopSurface = Enum.SurfaceType.Smooth
+	model.BottomSurface = Enum.SurfaceType.Smooth
+	model:SetAttribute("DefinitionId", definition.id)
+	model:SetAttribute("Cost", definition.cost)
+	model:SetAttribute("IncomePerTick", definition.incomePerTick)
+	model:SetAttribute("InstanceId", HttpService:GenerateGUID(false))
+	model.Parent = getConveyorFolder()
+
+	local prompt = Instance.new("ProximityPrompt")
+	prompt.ActionText = string.format("Buy for $%d", definition.cost)
+	prompt.ObjectText = definition.name
+	prompt.KeyboardKeyCode = Enum.KeyCode.E
+	prompt.RequiresLineOfSight = false
+	prompt.MaxActivationDistance = 10
+	prompt.Parent = model
+
+	prompt.Triggered:Connect(function(player)
+		if not EconomyService.TrySpend(player, definition.cost) then
+			return
+		end
+
+		EconomyService.AddUnit(player, {
+			instanceId = model:GetAttribute("InstanceId"),
+			definitionId = definition.id,
+			name = definition.name,
+			incomePerTick = definition.incomePerTick,
+			stolenFrom = nil,
+		})
+		UnitService.RefreshOwnerUnits(player)
+		model:Destroy()
+	end)
+end
+
+function ConveyorService.Start()
+	task.spawn(function()
+		while true do
+			task.wait(GameConfig.ConveyorSpawnSeconds)
+			local definition = Definitions[math.random(1, #Definitions)]
+			spawnDisplayUnit(definition)
+		end
+	end)
+end
+
+return ConveyorService
+
+
+===== src/ServerScriptService/Services/UnitService.lua =====
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+
+local GameState = require(script.Parent:WaitForChild("GameState"))
+local BaseService = require(script.Parent:WaitForChild("BaseService"))
+local EconomyService = require(script.Parent:WaitForChild("EconomyService"))
+local State = GameState.Data
+
+local UnitService = {}
+
+local function getBaseUnitsFolder()
+	local folder = Workspace:FindFirstChild("BaseUnits")
+	if folder then
+		return folder
+	end
+
+	folder = Instance.new("Folder")
+	folder.Name = "BaseUnits"
+	folder.Parent = Workspace
+	return folder
+end
+
+local function getOwnerFolder(owner)
+	local root = getBaseUnitsFolder()
+	local folder = root:FindFirstChild(owner.UserId)
+	if folder then
+		return folder
+	end
+
+	folder = Instance.new("Folder")
+	folder.Name = tostring(owner.UserId)
+	folder.Parent = root
+	return folder
+end
+
+local function getUnitCount(owner)
+	local profile = State.Players[owner]
+	return profile and #profile.Units or 0
+end
+
+function UnitService.CreateUnitPart(owner, unit)
+	local ownerFolder = getOwnerFolder(owner)
+	local base = State.Bases[owner]
+	if not base or not base.Part then
+		return nil
+	end
+
+	local index = getUnitCount(owner)
+	local offset = Vector3.new((index % 4) * 4 - 6, 3, math.floor(index / 4) * 4)
+
+	local part = Instance.new("Part")
+	part.Name = unit.name
+	part.Size = Vector3.new(3, 4, 3)
+	part.Position = base.Part.Position + offset
+	part.Anchored = true
+	part.Color = Color3.fromRGB(255, 255, 255)
+	part:SetAttribute("InstanceId", unit.instanceId or HttpService:GenerateGUID(false))
+	part:SetAttribute("OwnerUserId", owner.UserId)
+	part.Parent = ownerFolder
+
+	local prompt = Instance.new("ProximityPrompt")
+	prompt.ActionText = "Steal"
+	prompt.ObjectText = unit.name
+	prompt.KeyboardKeyCode = Enum.KeyCode.E
+	prompt.RequiresLineOfSight = false
+	prompt.MaxActivationDistance = 10
+	prompt.Parent = part
+
+	prompt.Triggered:Connect(function(player)
+		if player == owner or BaseService.IsLocked(owner) then
+			return
+		end
+
+		if State.Carry[player] then
+			return
+		end
+
+		local removedUnit = EconomyService.RemoveUnit(owner, part:GetAttribute("InstanceId"))
+		if not removedUnit then
+			return
+		end
+
+		State.Carry[player] = {
+			instanceId = part:GetAttribute("InstanceId"),
+			from = owner,
+			name = removedUnit.name,
+			incomePerTick = removedUnit.incomePerTick,
+		}
+		part:Destroy()
+		UnitService.RefreshOwnerUnits(owner)
+	end)
+
+	return part
+end
+
+function UnitService.RefreshOwnerUnits(owner)
+	local folder = getOwnerFolder(owner)
+	folder:ClearAllChildren()
+	local profile = GameState.EnsurePlayerState(owner)
+	for _, unit in ipairs(profile.Units) do
+		UnitService.CreateUnitPart(owner, unit)
+	end
+end
+
+Players.PlayerRemoving:Connect(function(player)
+	local root = Workspace:FindFirstChild("BaseUnits")
+	if not root then
+		return
+	end
+	local folder = root:FindFirstChild(tostring(player.UserId))
+	if folder then
+		folder:Destroy()
+	end
+end)
+
+return UnitService
+
+
+===== src/ServerScriptService/Services/StealService.lua =====
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local GameConfig = require(Shared:WaitForChild("GameConfig"))
+
+local GameState = require(script.Parent:WaitForChild("GameState"))
+local EconomyService = require(script.Parent:WaitForChild("EconomyService"))
+local UnitService = require(script.Parent:WaitForChild("UnitService"))
+local State = GameState.Data
+
+local StealService = {}
+
+local function characterInBase(player, owner)
+	local base = State.Bases[owner]
+	if not base or not base.Part then
+		return false
+	end
+
+	local character = player.Character
+	local rootPart = character and character:FindFirstChild("HumanoidRootPart")
+	if not rootPart then
+		return false
+	end
+
+	return (rootPart.Position - base.Part.Position).Magnitude <= 18
+end
+
+function StealService.TryBankCarry(player)
+	local carry = State.Carry[player]
+	if not carry then
+		return false
+	end
+
+	if not characterInBase(player, player) then
+		return false
+	end
+
+	EconomyService.AddUnit(player, {
+		instanceId = carry.instanceId,
+		definitionId = carry.instanceId,
+		name = carry.name,
+		incomePerTick = carry.incomePerTick,
+		stolenFrom = carry.from and carry.from.UserId or nil,
+	})
+	UnitService.RefreshOwnerUnits(player)
+	State.Carry[player] = nil
+	return true
+end
+
+function StealService.DropCarry(player)
+	local carry = State.Carry[player]
+	if not carry then
+		return
+	end
+
+	local from = carry.from
+	State.Carry[player] = nil
+	if from and Players:FindFirstChild(from.Name) then
+		UnitService.RefreshOwnerUnits(from)
+	end
+end
+
+function StealService.BindCharacter(player)
+	player.CharacterAdded:Connect(function(character)
+		local humanoid = character:WaitForChild("Humanoid")
+		humanoid.HealthChanged:Connect(function(health)
+			if health < humanoid.MaxHealth then
+				StealService.DropCarry(player)
+			end
+		end)
+		task.spawn(function()
+			while character.Parent do
+				task.wait(1)
+				if State.Carry[player] then
+					local success = StealService.TryBankCarry(player)
+					if success then
+						humanoid.WalkSpeed = GameConfig.NormalWalkSpeed
+					else
+						humanoid.WalkSpeed = GameConfig.StealWalkSpeed
+					end
+				else
+					humanoid.WalkSpeed = GameConfig.NormalWalkSpeed
+				end
+			end
+		end)
+	end)
+end
+
+return StealService
+
+
+===== src/StarterPlayer/StarterPlayerScripts/Hud.client.lua =====
+local Players = game:GetService("Players")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "BrainHeistHud"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = playerGui
+
+local label = Instance.new("TextLabel")
+label.Size = UDim2.new(0, 320, 0, 90)
+label.Position = UDim2.new(0, 20, 0, 20)
+label.BackgroundTransparency = 0.25
+label.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+label.TextColor3 = Color3.fromRGB(255, 255, 255)
+label.TextXAlignment = Enum.TextXAlignment.Left
+label.TextYAlignment = Enum.TextYAlignment.Top
+label.TextSize = 22
+label.Font = Enum.Font.GothamBold
+label.Parent = screenGui
+
+local function refresh()
+	local leaderstats = player:FindFirstChild("leaderstats")
+	if not leaderstats then
+		return
+	end
+
+	local cash = leaderstats:FindFirstChild("Cash")
+	local rebirths = leaderstats:FindFirstChild("Rebirths")
+	label.Text = string.format("Cash: $%s\nRebirths: %s\nTip: buy, defend, steal.", cash and cash.Value or 0, rebirths and rebirths.Value or 0)
+end
+
+task.spawn(function()
+	while true do
+		task.wait(0.5)
+		refresh()
+	end
+end)
+
+
+===== README.md =====
+# BrainHeist
+
+A Roblox starter project inspired by the buy/defend/steal loop popularized by games like *Steal a Brainrot*.
+
+## What this is
+
+- A starter, not a polished shipping game
+- Same broad loop:
+  - buy weird units from a conveyor
+  - units generate passive cash
+  - store them at your base
+  - steal from unlocked enemy bases
+  - rebirth for stronger progression
+- Original placeholder names/assets so you are not just shipping a copy-paste clone
+
+## What's included
+
+- Rojo project file: `default.project.json`
+- Shared config and unit definitions
+- Server services for:
+  - player state
+  - base assignment + locking
+  - conveyor purchases
+  - passive income
+  - stealing + banking stolen units
+  - rebirth pad logic
+- Basic HUD script
+
+## Studio setup
+
+1. Create a new baseplate in Roblox Studio.
+2. Add Rojo if you use external sync.
+3. Open this folder in your Rojo workflow.
+4. In Workspace, create:
+   - a folder named `Bases`
+   - inside it, SpawnLocation parts named `Base1`, `Base2`, `Base3`, etc.
+   - an optional part named `RebirthPad`
+5. Run the game with 2+ test players.
+
+## What you still need to add
+
+- Real art, memes, audio, and animations
+- Better base visuals and slot placement
+- Tool combat / stun bat
+- Proper notifications and VFX
+- DataStore saving
+- Anti-exploit checks
+- Monetization / gamepasses
+- Matchmaking and balancing
+
+## My blunt advice
+
+Do **not** ship it as an exact clone. Roblox copycats can pop short-term, but the better move is:
+
+- keep the addictive loop
+- change the theme
+- invent your own cast
+- add one mechanic the original does not have
+
+Good directions:
+
+- Steal a Startup
+- Steal a Meme Zoo
+- Steal a Crypto Creature
+- Steal a School Chaos Pet
+
+## Fast next step
+
+If you want, I can do either of these next:
+
+- make this into a cleaner Roblox Studio-ready v2 with remotes, UI, saving, and combat
+- re-theme it into something funnier/original so it has a shot at actually standing out
+
+
